@@ -1,0 +1,233 @@
+// Multi-tenant schema. Every tenant-owned model carries workspaceId.
+// Postgres Row-Level Security policies (see migrations/rls.sql) enforce isolation.
+
+generator client {
+  provider        = "prisma-client-js"
+  previewFeatures = ["postgresqlExtensions"]
+}
+
+datasource db {
+  provider   = "postgresql"
+  url        = env("DATABASE_URL")
+  extensions = [vector]
+}
+
+enum Role {
+  OWNER
+  ADMIN
+  AGENT
+  VIEWER
+}
+
+enum ChannelType {
+  MESSENGER
+  INSTAGRAM
+  WHATSAPP
+  TELEGRAM
+  WEBCHAT
+}
+
+enum ConversationStatus {
+  BOT
+  HUMAN
+  CLOSED
+}
+
+enum MessageDirection {
+  INBOUND
+  OUTBOUND
+}
+
+enum SenderType {
+  CONTACT
+  BOT
+  AGENT
+  SYSTEM
+}
+
+model Workspace {
+  id            String         @id @default(cuid())
+  name          String
+  slug          String         @unique
+  plan          String         @default("trial")
+  locale        String         @default("bn")
+  createdAt     DateTime       @default(now())
+  members       Membership[]
+  channels      Channel[]
+  contacts      Contact[]
+  conversations Conversation[]
+  botConfig     BotConfig?
+  documents     KnowledgeDoc[]
+  catalog       CatalogItem[]
+  usage         UsageRecord[]
+}
+
+model User {
+  id          String       @id @default(cuid())
+  email        String       @unique
+  name         String?
+  passwordHash String
+  createdAt   DateTime     @default(now())
+  memberships Membership[]
+}
+
+model Membership {
+  id          String    @id @default(cuid())
+  workspaceId String
+  userId      String
+  role        Role      @default(AGENT)
+  workspace   Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, userId])
+}
+
+model Channel {
+  id             String         @id @default(cuid())
+  workspaceId    String
+  type           ChannelType
+  // Platform id used to route webhooks: page id, IG account id, WA phone number id, bot id.
+  externalId     String
+  name           String
+  encryptedToken String
+  active         Boolean        @default(true)
+  createdAt      DateTime       @default(now())
+  workspace      Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  conversations  Conversation[]
+
+  @@unique([type, externalId])
+  @@index([workspaceId])
+}
+
+model Contact {
+  id            String         @id @default(cuid())
+  workspaceId   String
+  name          String?
+  phone         String?
+  email         String?
+  tags          String[]
+  leadStatus    String?
+  createdAt     DateTime       @default(now())
+  workspace     Workspace      @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  identities    ContactIdentity[]
+  conversations Conversation[]
+
+  @@index([workspaceId])
+}
+
+// One contact can reach us on several channels.
+model ContactIdentity {
+  id          String      @id @default(cuid())
+  workspaceId String
+  contactId   String
+  channelType ChannelType
+  externalId  String
+  contact     Contact     @relation(fields: [contactId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, channelType, externalId])
+}
+
+model Conversation {
+  id              String             @id @default(cuid())
+  workspaceId     String
+  channelId       String
+  contactId       String
+  status          ConversationStatus @default(BOT)
+  assignedUserId  String?
+  lastInboundAt   DateTime?
+  createdAt       DateTime           @default(now())
+  updatedAt       DateTime           @updatedAt
+  workspace       Workspace          @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  channel         Channel            @relation(fields: [channelId], references: [id], onDelete: Cascade)
+  contact         Contact            @relation(fields: [contactId], references: [id], onDelete: Cascade)
+  messages        Message[]
+
+  @@index([workspaceId, status, updatedAt])
+}
+
+model Message {
+  id                String           @id @default(cuid())
+  workspaceId       String
+  conversationId    String
+  direction         MessageDirection
+  senderType        SenderType
+  text              String?
+  attachments       Json?
+  // Platform message id; unique per channel type for idempotent webhook processing.
+  externalId        String?
+  createdAt         DateTime         @default(now())
+  conversation      Conversation     @relation(fields: [conversationId], references: [id], onDelete: Cascade)
+
+  @@unique([workspaceId, externalId])
+  @@index([conversationId, createdAt])
+}
+
+model BotConfig {
+  id             String    @id @default(cuid())
+  workspaceId    String    @unique
+  botName        String    @default("Assistant")
+  persona        String    @default("")
+  languages      String[]  @default(["bn", "en"])
+  forbiddenTopics String[]
+  handoffKeywords String[] @default(["human", "agent", "মানুষ"])
+  monthlyReplyLimit Int    @default(2000)
+  workspace      Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+}
+
+model KnowledgeDoc {
+  id          String           @id @default(cuid())
+  workspaceId String
+  title       String
+  source      String
+  createdAt   DateTime         @default(now())
+  workspace   Workspace        @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+  chunks      KnowledgeChunk[]
+
+  @@index([workspaceId])
+}
+
+model KnowledgeChunk {
+  id          String                       @id @default(cuid())
+  workspaceId String
+  docId       String
+  content     String
+  embedding   Unsupported("vector(1024)")?
+  doc         KnowledgeDoc                 @relation(fields: [docId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId])
+}
+
+model UsageRecord {
+  id           String    @id @default(cuid())
+  workspaceId  String
+  model        String
+  inputTokens  Int
+  outputTokens Int
+  createdAt    DateTime  @default(now())
+  workspace    Workspace @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId, createdAt])
+}
+
+enum CatalogKind {
+  PRODUCT
+  SERVICE
+}
+
+// Products or services the client adds in the panel; the bot answers prices and details from here.
+model CatalogItem {
+  id          String      @id @default(cuid())
+  workspaceId String
+  kind        CatalogKind @default(PRODUCT)
+  name        String
+  price       Decimal?    @db.Decimal(12, 2)
+  currency    String      @default("BDT")
+  description String      @default("")
+  imageUrl    String?
+  available   Boolean     @default(true)
+  createdAt   DateTime    @default(now())
+  updatedAt   DateTime    @updatedAt
+  workspace   Workspace   @relation(fields: [workspaceId], references: [id], onDelete: Cascade)
+
+  @@index([workspaceId])
+}
